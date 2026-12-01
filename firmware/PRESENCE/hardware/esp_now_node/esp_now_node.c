@@ -17,7 +17,7 @@ static uint32_t s_tx_success_count = 0;
 static uint32_t s_tx_fail_count = 0;
 static SemaphoreHandle_t s_tx_sem = NULL;
 static esp_now_send_status_t s_last_status = ESP_NOW_SEND_FAIL;
-static bool s_try_next_channel;
+static uint8_t s_consecutive_nacks = 0;
 static bool s_is_connected = false;
 
 static void on_esp_now_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status) {
@@ -134,6 +134,17 @@ esp_err_t esp_now_node_send_raw(const uint8_t *mac, const uint8_t *data, size_t 
   return err;
 }
 
+static bool send_telemetry_wait_ack(const uint8_t *gw_mac, const NodeTelemetry_t *telemetry) {
+  if (s_tx_sem) xSemaphoreTake(s_tx_sem, 0);
+  if (esp_now_node_send_raw(gw_mac, (const uint8_t *)telemetry, sizeof(*telemetry)) != ESP_OK) {
+    return false;
+  }
+  if (!s_tx_sem || xSemaphoreTake(s_tx_sem, pdMS_TO_TICKS(250)) != pdTRUE) {
+    return false;
+  }
+  return (s_last_status == ESP_NOW_SEND_SUCCESS);
+}
+
 esp_err_t esp_now_node_send_telemetry(const uint8_t *gateway_mac, const NodeTelemetry_t *telemetry) {
   if (!telemetry) return ESP_ERR_INVALID_ARG;
 
@@ -141,27 +152,16 @@ esp_err_t esp_now_node_send_telemetry(const uint8_t *gateway_mac, const NodeTele
   const uint8_t *gw_mac = gateway_mac ? gateway_mac : s_default_gw_mac;
 
   /* Lấy kênh Wi-Fi hiện tại */
-  uint8_t cur_channel = 1;
+  uint8_t cur_channel = ESP_NOW_WIFI_CHANNEL;
   wifi_second_chan_t sec_chan;
   esp_wifi_get_channel(&cur_channel, &sec_chan);
 
-  /* Chuyển kênh nếu lần trước bị NACK */
   uint8_t first_chan = 1;
   uint8_t last_chan = 13;
   wifi_country_t country;
   if (esp_wifi_get_country(&country) == ESP_OK && country.nchan > 0) {
     first_chan = country.schan;
     last_chan = country.schan + country.nchan - 1;
-  }
-  if (s_try_next_channel) {
-    uint8_t next = (cur_channel < first_chan || cur_channel >= last_chan)
-                       ? first_chan
-                       : (cur_channel + 1);
-    if (esp_wifi_set_channel(next, WIFI_SECOND_CHAN_NONE) == ESP_OK) {
-      cur_channel = next;
-      vTaskDelay(pdMS_TO_TICKS(15));
-    }
-    s_try_next_channel = false;
   }
 
   /* In log ban tin gui di dinh dang cot thang hang */
@@ -176,24 +176,44 @@ esp_err_t esp_now_node_send_telemetry(const uint8_t *gateway_mac, const NodeTele
              presence_str, telemetry->battery_volt, cur_channel);
   }
 
-  if (s_tx_sem) xSemaphoreTake(s_tx_sem, 0);
-  esp_err_t err = esp_now_node_send_raw(gw_mac, (const uint8_t *)telemetry, sizeof(*telemetry));
-  if (err != ESP_OK) return err;
-
-  if (!s_tx_sem || xSemaphoreTake(s_tx_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
-    ESP_LOGW(TAG, "  -> [TIMEOUT] Khong nhan duoc phan hoi ACK tu Gateway");
-    return ESP_ERR_TIMEOUT;
+  /* Thử gửi trên kênh hiện tại (retry nhanh 1 lần sau 60ms nếu bị nhiễu tức thời) */
+  if (send_telemetry_wait_ack(gw_mac, telemetry)) {
+    s_consecutive_nacks = 0;
+    ESP_LOGI(TAG, "  -> [ACK] Gateway da nhan thanh cong!");
+    return ESP_OK;
+  }
+  vTaskDelay(pdMS_TO_TICKS(60));
+  if (send_telemetry_wait_ack(gw_mac, telemetry)) {
+    s_consecutive_nacks = 0;
+    ESP_LOGI(TAG, "  -> [ACK] Gateway da nhan thanh cong (retry)!");
+    return ESP_OK;
   }
 
-  s_try_next_channel = (s_last_status != ESP_NOW_SEND_SUCCESS);
-  if (s_try_next_channel) {
-    uint8_t probe_next = (cur_channel >= last_chan) ? first_chan : (cur_channel + 1);
-    ESP_LOGW(TAG, "  -> [NACK] Gateway chua nhan -> Lan toi do Kenh %u", probe_next);
+  s_consecutive_nacks++;
+  if (s_consecutive_nacks < 3) {
+    ESP_LOGW(TAG, "  -> [NACK %u/3] Giu nguyen Kenh %u (khong nhay kenh khi nhieu ngan)",
+             s_consecutive_nacks, cur_channel);
     return ESP_FAIL;
   }
 
-  ESP_LOGI(TAG, "  -> [ACK] Gateway da nhan thanh cong!");
-  return ESP_OK;
+  /* Mất ACK 3 chu kỳ liên tiếp -> quét nhanh toàn bộ kênh 1..13 (~1 giây) để tìm Gateway */
+  ESP_LOGW(TAG, "  -> [NACK 3/3] Dang quet nhanh kenh %u..%u tim Gateway...", first_chan, last_chan);
+  for (uint8_t ch = first_chan; ch <= last_chan; ch++) {
+    if (ch == cur_channel) continue;
+    if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) continue;
+    vTaskDelay(pdMS_TO_TICKS(15));
+    if (send_telemetry_wait_ack(gw_mac, telemetry)) {
+      s_consecutive_nacks = 0;
+      ESP_LOGI(TAG, "  -> [ACK] Da khoa Kenh moi: CH %u!", ch);
+      return ESP_OK;
+    }
+  }
+
+  /* Không tìm thấy trên kênh nào (Gateway có thể đang mất điện) -> quay về kênh mặc định */
+  esp_wifi_set_channel(ESP_NOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  s_consecutive_nacks = 0;
+  ESP_LOGW(TAG, "  -> [NACK] Khong tim thay Gateway, quay ve Kenh mac dinh %u", ESP_NOW_WIFI_CHANNEL);
+  return ESP_FAIL;
 }
 
 void esp_now_node_register_cmd_cb(esp_now_cmd_cb_t cb) {
