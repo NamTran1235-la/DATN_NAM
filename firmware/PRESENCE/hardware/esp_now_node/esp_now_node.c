@@ -146,14 +146,20 @@ esp_err_t esp_now_node_send_telemetry(const uint8_t *gateway_mac, const NodeTele
   esp_wifi_get_channel(&cur_channel, &sec_chan);
 
   /* Chuyển kênh nếu lần trước bị NACK */
+  uint8_t first_chan = 1;
+  uint8_t last_chan = 13;
+  wifi_country_t country;
+  if (esp_wifi_get_country(&country) == ESP_OK && country.nchan > 0) {
+    first_chan = country.schan;
+    last_chan = country.schan + country.nchan - 1;
+  }
   if (s_try_next_channel) {
-    wifi_country_t country;
-    if (esp_wifi_get_country(&country) == ESP_OK) {
-      uint8_t last = country.schan + country.nchan - 1;
-      uint8_t next = cur_channel < country.schan || cur_channel >= last ? country.schan : cur_channel + 1;
-      if (esp_wifi_set_channel(next, WIFI_SECOND_CHAN_NONE) == ESP_OK) {
-        cur_channel = next;
-      }
+    uint8_t next = (cur_channel < first_chan || cur_channel >= last_chan)
+                       ? first_chan
+                       : (cur_channel + 1);
+    if (esp_wifi_set_channel(next, WIFI_SECOND_CHAN_NONE) == ESP_OK) {
+      cur_channel = next;
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
     s_try_next_channel = false;
   }
@@ -181,7 +187,7 @@ esp_err_t esp_now_node_send_telemetry(const uint8_t *gateway_mac, const NodeTele
 
   s_try_next_channel = (s_last_status != ESP_NOW_SEND_SUCCESS);
   if (s_try_next_channel) {
-    uint8_t probe_next = (cur_channel >= 11) ? 1 : (cur_channel + 1);
+    uint8_t probe_next = (cur_channel >= last_chan) ? first_chan : (cur_channel + 1);
     ESP_LOGW(TAG, "  -> [NACK] Gateway chua nhan -> Lan toi do Kenh %u", probe_next);
     return ESP_FAIL;
   }

@@ -9,7 +9,7 @@
 #define NODE_ID                   1
 #define NODE_NAME                 "PRESENCE_01"
 
-#define ESP_NOW_WIFI_CHANNEL      1
+#define ESP_NOW_WIFI_CHANNEL      4
 #define TELEMETRY_INTERVAL_MS     2500
 #define GATEWAY_MAC_ADDR          {0x28, 0x84, 0x85, 0x97, 0xE2, 0x28}
 

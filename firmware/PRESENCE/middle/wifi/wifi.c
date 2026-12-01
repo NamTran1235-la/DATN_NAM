@@ -35,7 +35,21 @@ esp_err_t wifi_esp_now_init(uint8_t channel) {
 
   ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+  wifi_country_t country = {
+      .cc = "01 ",
+      .schan = 1,
+      .nchan = 13,
+      .max_tx_power = 20,
+      .policy = WIFI_COUNTRY_POLICY_MANUAL,
+  };
+  esp_wifi_set_country(&country);
+
   ESP_ERROR_CHECK(esp_wifi_start());
+
+  /* Giảm công suất phát xuống 8.5 dBm (34 * 0.25dBm) để tránh méo RF / sụt áp
+   * trên mạch ESP32-C3 SuperMini gây NACK 100% ở khoảng cách gần */
+  esp_wifi_set_max_tx_power(34);
 
   err = esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
   if (err != ESP_OK) {
@@ -47,7 +61,7 @@ esp_err_t wifi_esp_now_init(uint8_t channel) {
 
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
 
-  ESP_LOGI(TAG, "Khởi tạo Wi-Fi Station cho ESP-NOW thành công trên Kênh %d (PS NONE)!", channel);
+  ESP_LOGI(TAG, "Khởi tạo Wi-Fi Station cho ESP-NOW thành công trên Kênh %d (CH 1-13, TX 8.5dBm, PS NONE)!", channel);
   return ESP_OK;
 }
 
