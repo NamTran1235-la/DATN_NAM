@@ -293,3 +293,64 @@ Firmware được cập nhật tương ứng:
 Đã build firmware và kiểm tra host cho chọn đúng home, snapshot rỗng hợp lệ, API lỗi, thiếu rooms/devices; kiểm tra backend cho xóa ID cũ và bỏ qua sự kiện trạng thái đến muộn.
 
 Cần nạp lại Gate để kiểm chứng với tài khoản thực. Nếu yêu cầu bỏ cache vẫn trả hai ID, không tự ép `ac_count=1`: đối chiếu user/home với web Hunonic đang mở và response API mới. Chưa xác nhận nguyên nhân phía cloud khi chưa chạy lại phần cứng.
+
+
+---
+
+## 11. Quy trình chuẩn đoán & khắc phục khi Hunonic không điều khiển được do lệch JSON `AC_CONTROL` (01/12/2026)
+
+### Triệu chứng
+- Web chính chủ `web.hunonic.com` và App Hunonic vẫn bật/tắt điều hòa bình thường.
+- Web nội bộ vẫn **xem được trạng thái bật/tắt & nhiệt độ** (nhận `AC_STATE` 2 chiều bình thường), nhưng **bấm điều khiển từ Web nội bộ thì điều hòa không phản hồi**.
+- Trên serial ESP32-S3 (`/dev/ttyACM0`) thấy `-> BAN LENH QUA WS`, nhưng **không có gói `<- [WS INCOMING DECRYPTED]: ... "event":"AC_STATE"`** (và không có `"result":1` từ IR Hub) trả về.
+- Kèm theo 2 lỗi phụ trên Web: hiện 2 thẻ điều hòa (1 thẻ ID cũ đã xóa + 1 thẻ mới) và giao diện chớp tắt mất thiết bị theo chu kỳ ~10 giây.
+
+### Quy trình xử lý từng bước (Runbook cho các lần sau)
+
+#### Bước 1: Đối chiếu trực tiếp payload chuẩn từ bundle JS chính chủ `web.hunonic.com`
+Khi Hunonic thay đổi định dạng lệnh hoặc thêm dòng thiết bị mới, luôn kiểm tra trực tiếp file JS entry mới nhất trên `https://web.hunonic.com/`:
+1. Lấy tên file entry JS mới nhất từ `https://web.hunonic.com/` (ví dụ `entry/index-CPmXWNtn.js`).
+2. Trích xuất các hàm dựng gói tin điều khiển IR trong bundle:
+   - `jl(e)`: suy luận phiên bản giao thức từ `root_type` trước, rồi mới tới `type`:
+     - Nếu thuộc `{"irwifi", "irchild", "ir_child"}` → `"irwifi"`
+     - Ngược lại (ví dụ `root_type: "irchildv2"`) → **`"irwifiv2"`**
+   - `Cl(e)` & `Sl(e)`: chọn `root_id` bằng cách **ưu tiên dùng trực tiếp `e.irchild_root_id`** (giữ nguyên chuỗi token đã mã hóa `iv:ct` nếu API đã trả về, không mã hóa đè lần 2).
+   - `qm(e, t, userId, act)`: tạo object `action` với key động **`[jl(e)]: 1`** (tức `"irwifiv2": 1` cho `irchildv2`, hoặc `"irwifi": 1` cho `irwifi`).
+   - `bl.buildEventPub(...)` & `publishControlDevice(...)`: đóng gói `cmd` (`type`, `root_type`, `topicSub`, `topicPub`, `event: "AC_CONTROL"`, `root_id`, `action`) và gửi dưới dạng `{"topic": topicSub, "type": "pub", "payload": JSON.stringify(cmd)}` được mã hóa AES-GCM.
+
+#### Bước 2: Cập nhật Firmware ESP32-S3 (`hunonic_bridge`)
+- **`firmware/GATE/middle/hunonic_bridge/hunonic_bridge.h`**:
+  - Lưu riêng `hub_id`, `hub_type` (protocol đã tính theo `jl(e)`), `root_id` (lưu `irchild_root_id` và cờ `root_id_is_encrypted`), mở rộng `topic_sub[160]` & `topic_pub[160]`.
+- **`firmware/GATE/middle/hunonic_bridge/hunonic_bridge.c`**:
+  - Trong `hunonic_bridge_sync_devices()`:
+    - Tính `ac->hub_type` theo đúng `jl(e)` (kiểm tra `root_type` trước rồi mới `type`).
+    - Ưu tiên lưu trực tiếp `irchild_root_id` vào `ac->root_id` và đánh dấu `ac->root_id_is_encrypted = (strchr(..., ':') != NULL)`.
+  - Trong `hunonic_bridge_control()`:
+    - Dùng `proto_type = target->hub_type` cho cả `cmd.type`, `cmd.root_type` và `action[proto_type] = 1`.
+    - Nếu `target->root_id_is_encrypted == true` → gửi thẳng `target->root_id` vào `cmd.root_id` (không mã hóa lại). Chỉ mã hóa ID số của Hub khi không có token `irchild_root_id`.
+- Build và nạp xuống ESP32-S3:
+  ```bash
+  cd /home/quanghaictu/DATN_NAM/firmware/GATE
+  ./esp.sh build && ./esp.sh flash
+  ```
+
+#### Bước 3: Dọn thẻ điều hòa ảo & tự map ID cũ trên Backend
+- **`web_app/backend/app/mqtt_service.py`**:
+  - Khi nhận `heartbeat` có `ac_count == 1`, cập nhật `_ac_inventory_ids = {ac_id}` và tự xóa các ID cũ không còn tồn tại khỏi cache.
+  - Bỏ qua các gói `ac_state` mang ID không thuộc `_ac_inventory_ids`.
+- **`web_app/backend/app/routers/hvac_router.py`**:
+  - Nếu client gửi lệnh điều khiển tới `device_id` cũ đã bị xóa nhưng hệ thống chỉ còn 1 điều hòa đang hoạt động, tự động ánh xạ sang ID điều hòa đang hoạt động đó.
+
+#### Bước 4: Sửa lỗi Web chớp tắt mất thiết bị mỗi 10 giây
+- **`web_app/frontend/html/js/main.js`**:
+  - Trong `syncUserDevicesFromServer()` (chạy định kỳ 10s gọi `/api/user/devices`): **giữ nguyên trạng thái runtime trực tiếp** (`online`, `state`, `power`, `temp`, `mode`, `fan` và `children` điều hòa đang live) khi merge với cấu hình tĩnh từ DB, tránh bị snapshot cũ (`children: []`, `online: false`) ghi đè làm mất thẻ rồi 2.5s sau `fetchStatus()` mới vẽ lại.
+  - Trong `renderSubViewDevices()`: so sánh `grid._lastRenderedHtml !== nextHtml` trước khi gán `grid.innerHTML` để không vẽ lại DOM khi dữ liệu không đổi.
+- **`web_app/frontend/html/index.html`**: Tăng version cache query cho `js/main.js` (ví dụ `?v=152`).
+
+#### Bước 5: Tiêu chuẩn xác nhận thành công (End-to-End Verification)
+Không chỉ nhìn log backend báo `result: ok` (vì Gateway phản hồi lạc quan lên MQTT). Phải xác nhận đủ **3 dấu hiệu thực tế**:
+1. **Serial ESP32-S3 (`/dev/ttyACM0`)** khi bắn lệnh từ Web/API phải nhận về **2 gói `AC_STATE` từ Hunonic Cloud**:
+   - Gói 1 trên `topicSub` (~200–300ms): xác nhận Cloud đã nhận `AC_CONTROL`.
+   - Gói 2 trên `topicPub` (~500ms): có `"result":1` xác nhận **IR Hub vật lý đã phát tín hiệu hồng ngoại**.
+2. **API `/api/hvac/status`**: `children` chỉ chứa đúng số điều hòa thật trên App Hunonic, `online: true`.
+3. **Giao diện Web**: Mở mục `IR trung tâm` theo dõi trên 30 giây, thẻ điều hòa đứng yên ổn định, không chớp tắt, bật/tắt phản hồi ngay trên điều hòa thật.

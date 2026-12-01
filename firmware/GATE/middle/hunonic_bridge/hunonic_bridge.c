@@ -35,8 +35,9 @@ static char s_user_id[32] = {0};
 static char s_phone[PHONE_MAX_LEN] = {0};
 static char s_password[PASS_MAX_LEN] = {0};
 static char s_ir_gateway_root_id[128] = {0};
-static char s_ir_gateway_topic_sub[128] = {0};
-static char s_ir_gateway_topic_pub[128] = {0};
+static char s_ir_gateway_type[24] = "irwifiv2";
+static char s_ir_gateway_topic_sub[160] = {0};
+static char s_ir_gateway_topic_pub[160] = {0};
 static bool s_is_ir_hub_online = false;
 static char s_selected_home_id[32];
 static esp_err_t s_last_sync_error = ESP_ERR_INVALID_STATE;
@@ -55,7 +56,7 @@ static bool s_is_ws_connected = false;
 /* TLS sync needs sizeable mbedTLS buffers.  Never run it alongside command
  * encryption, otherwise esp-aes can fail to allocate memory. */
 static SemaphoreHandle_t s_hunonic_io_mutex = NULL;
-static char s_ws_subscribed_topics[MAX_WS_SUBSCRIBED_TOPICS][128];
+static char s_ws_subscribed_topics[MAX_WS_SUBSCRIBED_TOPICS][160];
 static int s_ws_subscribed_topic_count = 0;
 
 static hunonic_ac_state_cb_t s_state_cb = NULL;
@@ -568,6 +569,9 @@ esp_err_t hunonic_bridge_sync_devices(void) {
                * the hub device id (for example 3987670), so prefer dev.id. */
               bool is_ir_hub = is_ir_hub_type(type_str);
               if (is_ir_hub) {
+                if (type_str && type_str[0]) {
+                  strlcpy(s_ir_gateway_type, type_str, sizeof(s_ir_gateway_type));
+                }
                 if (is_numeric_id(dev_id_str)) {
                   strncpy(s_ir_gateway_root_id, dev_id_str,
                           sizeof(s_ir_gateway_root_id) - 1);
@@ -597,10 +601,10 @@ esp_err_t hunonic_bridge_sync_devices(void) {
                 }
                 found_ir_in_sync = true;
                 ir_online_in_sync = is_st_online;
-                ESP_LOGI(TAG, "Hunonic API: Tram IR Hub [%s]: %s (state raw: %s)",
+                ESP_LOGI(TAG, "Hunonic API: Tram IR Hub [%s]: %s (type=%s)",
                          s_ir_gateway_root_id,
                          is_st_online ? "ONLINE (Dang hoat dong)" : "OFFLINE (Rut nguon / Chua cam dien)",
-                         st ? (cJSON_IsString(st) ? st->valuestring : "num") : "null");
+                         type_str);
               }
 
               cJSON *cat = cJSON_GetObjectItem(dev, "category");
@@ -646,18 +650,28 @@ esp_err_t hunonic_bridge_sync_devices(void) {
                     brand_obj ? cJSON_GetObjectItem(brand_obj, "id") : NULL;
 
                 json_id_to_string(id, ac->id, sizeof(ac->id));
-                /* Some API revisions provide a numeric irchild_root_id;
-                 * others provide root_id as an opaque routing token. */
-                if (is_numeric_id(irchild_root_id_str)) {
-                  strlcpy(ac->root_id, irchild_root_id_str,
-                          sizeof(ac->root_id));
-                  ac->root_id_is_encrypted = false;
+                if (parent_hub) {
+                  json_id_to_string(cJSON_GetObjectItem(parent_hub, "id"),
+                                    ac->hub_id, sizeof(ac->hub_id));
+                } else {
+                  strlcpy(ac->hub_id, s_ir_gateway_root_id, sizeof(ac->hub_id));
+                }
+                /* Match official web.hunonic.com jl(e): check root_type first, then type */
+                const char *proto_src = (root_type_str && root_type_str[0]) ? root_type_str : type_str;
+                bool is_v1_proto = proto_src && (strcasecmp(proto_src, "irwifi") == 0 ||
+                                                 strcasecmp(proto_src, "irchild") == 0 ||
+                                                 strcasecmp(proto_src, "ir_child") == 0);
+                strlcpy(ac->hub_type, is_v1_proto ? "irwifi" : "irwifiv2",
+                        sizeof(ac->hub_type));
+                /* Match official web.hunonic.com Cl(e): prefer irchild_root_id directly */
+                if (irchild_root_id_str[0] != '\0') {
+                  strlcpy(ac->root_id, irchild_root_id_str, sizeof(ac->root_id));
+                  ac->root_id_is_encrypted = (strchr(irchild_root_id_str, ':') != NULL);
                 } else if (strchr(root_id_str, ':') != NULL) {
                   strlcpy(ac->root_id, root_id_str, sizeof(ac->root_id));
                   ac->root_id_is_encrypted = true;
                 } else {
-                  strlcpy(ac->root_id, s_ir_gateway_root_id,
-                          sizeof(ac->root_id));
+                  strlcpy(ac->root_id, ac->hub_id, sizeof(ac->root_id));
                   ac->root_id_is_encrypted = false;
                 }
                 if (name && name->valuestring)
@@ -700,10 +714,11 @@ esp_err_t hunonic_bridge_sync_devices(void) {
 
                 ac->is_valid = true;
                 ESP_LOGI(TAG,
-                         "-> Phat hien Dieu hoa: [%s] '%s' (Brand %d) | "
+                         "-> Phat hien Dieu hoa: [%s] '%s' (Brand %d, proto=%s, enc=%d) | "
                          "Power=%d, Temp=%d, Mode=%d, Fan=%d",
-                         ac->id, ac->name, ac->brand, ac->power, ac->temp,
-                         ac->mode, ac->fan);
+                         ac->id, ac->name, ac->brand, ac->hub_type,
+                         ac->root_id_is_encrypted ? 1 : 0,
+                         ac->power, ac->temp, ac->mode, ac->fan);
 
                 s_ac_count++;
               }
@@ -1310,22 +1325,37 @@ esp_err_t hunonic_bridge_control(const char *device_id, int power, int temp,
   xSemaphoreTake(s_hunonic_io_mutex, portMAX_DELAY);
 
   int64_t now_ms = (int64_t)(esp_timer_get_time() / 1000);
-  /* Captured from the official Hunonic web client: AC_CONTROL always wraps
-   * the numeric IR hub device ID in a fresh encrypted root_id token. */
-  const char *r_id = s_ir_gateway_root_id;
+  /* Match official web.hunonic.com Sl(e) / Cl(e) / jl(e) / qm():
+   * - proto_type comes from jl(e) ("irwifi" or "irwifiv2")
+   * - root_id uses irchild_root_id directly if already encrypted ("iv:ct"),
+   *   otherwise encrypts the numeric IR hub device ID. */
+  const char *proto_type =
+      (target->hub_type[0] != '\0') ? target->hub_type : "irwifiv2";
   char encrypted_root_id[256] = {0};
-  if (!is_numeric_id(r_id) ||
-      hunonic_crypto_encrypt(r_id, encrypted_root_id,
-                             sizeof(encrypted_root_id)) != ESP_OK) {
-    ESP_LOGE(TAG, "Khong ma hoa duoc IR Hub ID cho dieu hoa [%s]", target->id);
-    xSemaphoreGive(s_hunonic_io_mutex);
-    return ESP_FAIL;
+  const char *cmd_root_id = NULL;
+  if (target->root_id_is_encrypted && target->root_id[0] != '\0') {
+    cmd_root_id = target->root_id;
+  } else {
+    const char *r_id = is_numeric_id(target->root_id)
+                           ? target->root_id
+                           : (is_numeric_id(target->hub_id)
+                                  ? target->hub_id
+                                  : s_ir_gateway_root_id);
+    if (!is_numeric_id(r_id) ||
+        hunonic_crypto_encrypt(r_id, encrypted_root_id,
+                               sizeof(encrypted_root_id)) != ESP_OK) {
+      ESP_LOGE(TAG, "Khong ma hoa duoc IR Hub ID cho dieu hoa [%s]", target->id);
+      xSemaphoreGive(s_hunonic_io_mutex);
+      return ESP_FAIL;
+    }
+    cmd_root_id = encrypted_root_id;
   }
-  ESP_LOGI(TAG, "Gui AC_CONTROL: AC=%s, IR Hub=%s, brand=%d", target->id,
-           r_id, target->brand);
+  ESP_LOGI(TAG, "Gui AC_CONTROL: AC=%s, Hub=%s, proto=%s, enc_root=%d, brand=%d",
+           target->id, target->hub_id, proto_type,
+           target->root_id_is_encrypted ? 1 : 0, target->brand);
 
   cJSON *action = cJSON_CreateObject();
-  cJSON_AddNumberToObject(action, "irwifiv2", 1);
+  cJSON_AddNumberToObject(action, proto_type, 1);
   cJSON_AddNumberToObject(action, "type", 1);
   cJSON_AddNumberToObject(action, "brand", target->brand);
   cJSON_AddNumberToObject(action, "power", power);
@@ -1337,12 +1367,12 @@ esp_err_t hunonic_bridge_control(const char *device_id, int power, int temp,
 
   cJSON *cmd = cJSON_CreateObject();
   cJSON_AddStringToObject(cmd, "id", target->id);
-  cJSON_AddStringToObject(cmd, "type", "irwifiv2");
-  cJSON_AddStringToObject(cmd, "root_type", "irwifiv2");
+  cJSON_AddStringToObject(cmd, "type", proto_type);
+  cJSON_AddStringToObject(cmd, "root_type", proto_type);
   cJSON_AddStringToObject(cmd, "topicSub", target->topic_sub);
   cJSON_AddStringToObject(cmd, "topicPub", target->topic_pub);
   cJSON_AddStringToObject(cmd, "event", "AC_CONTROL");
-  cJSON_AddStringToObject(cmd, "root_id", encrypted_root_id);
+  cJSON_AddStringToObject(cmd, "root_id", cmd_root_id);
   cJSON_AddItemToObject(cmd, "action", action);
 
   char *cmd_str = cJSON_PrintUnformatted(cmd);
@@ -1356,6 +1386,7 @@ esp_err_t hunonic_bridge_control(const char *device_id, int power, int temp,
 
   char *pub_str = cJSON_PrintUnformatted(pub_obj);
   cJSON_Delete(pub_obj);
+  ESP_LOGD(TAG, "-> [WS PUB PLAINTEXT]: %s", pub_str ? pub_str : "(null)");
 
   cJSON *envelope = cJSON_CreateObject();
   cJSON_AddStringToObject(envelope, "data", pub_str);

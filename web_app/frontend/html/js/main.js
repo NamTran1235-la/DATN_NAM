@@ -1156,6 +1156,26 @@ document.addEventListener("DOMContentLoaded", () => {
             cleanServerDevs.unshift(defaultIr);
           }
 
+          // Giữ nguyên trạng thái runtime trực tiếp (online, state, children điều hòa live)
+          // tránh bị snapshot cũ trong DB ghi đè gây chớp tắt mất thiết bị mỗi 10s
+          cleanServerDevs = cleanServerDevs.map(sDev => {
+            const localDev = customDevices.find(c => c.id === sDev.id);
+            if (!localDev) return sDev;
+            const merged = { ...sDev };
+            if (localDev.online !== undefined) merged.online = localDev.online;
+            if (localDev.state !== undefined) merged.state = localDev.state;
+            if (localDev.power !== undefined) merged.power = localDev.power;
+            if (localDev.temp !== undefined) merged.temp = localDev.temp;
+            if (localDev.mode !== undefined) merged.mode = localDev.mode;
+            if (localDev.fan !== undefined) merged.fan = localDev.fan;
+            if (sDev.type === "ir_hub" || sDev.id === "dev_ir_hub_hunonic" || (sDev.id && sDev.id.includes("ir_hub"))) {
+              if (Array.isArray(localDev.children) && localDev.children.length > 0) {
+                merged.children = localDev.children;
+              }
+            }
+            return merged;
+          });
+
           const curDevsStr = JSON.stringify(customDevices);
           const srvDevsStr = JSON.stringify(cleanServerDevs);
           if (curDevsStr !== srvDevsStr) {
@@ -3426,7 +3446,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const children = (dev && dev.children) ? dev.children : [];
 
       if (children.length === 0) {
-        grid.innerHTML = `
+        const emptyHtml = `
           <div class="empty-ac-card-wrapper" style="grid-column: 1 / -1; display: flex; justify-content: center; width: 100%; margin: 20px 0;">
             <div style="max-width: 480px; width: 100%; background: #ffffff; border-radius: 20px; padding: 36px 28px; text-align: center; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.15); border: 1px solid rgba(226, 232, 240, 0.9);">
               <div style="width: 64px; height: 64px; border-radius: 50%; background: #ecfdf5; color: #00b06f; display: flex; align-items: center; justify-content: center; font-size: 28px; margin: 0 auto 16px; box-shadow: 0 4px 12px rgba(0, 176, 111, 0.15);">
@@ -3444,6 +3464,10 @@ document.addEventListener("DOMContentLoaded", () => {
             </div>
           </div>
         `;
+        if (grid._lastRenderedHtml !== emptyHtml) {
+          grid.innerHTML = emptyHtml;
+          grid._lastRenderedHtml = emptyHtml;
+        }
         return;
       }
 
@@ -3475,7 +3499,10 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         `;
       });
-      grid.innerHTML = html;
+      if (grid._lastRenderedHtml !== html) {
+        grid.innerHTML = html;
+        grid._lastRenderedHtml = html;
+      }
     } else if (type === "gateway") {
       foundHub = getActiveIrHub();
       const isIrOnline = foundHub ? isDeviceOnline(foundHub) : false;
@@ -3574,7 +3601,11 @@ document.addEventListener("DOMContentLoaded", () => {
           btnAddGwSub.addEventListener("click", () => openGatewayDrawer(true));
         }
       } else {
-        grid.innerHTML = irSubCardHtml + extraCardsHtml;
+        const nextHtml = irSubCardHtml + extraCardsHtml;
+        if (grid._lastRenderedHtml !== nextHtml) {
+          grid.innerHTML = nextHtml;
+          grid._lastRenderedHtml = nextHtml;
+        }
       }
     }
   }

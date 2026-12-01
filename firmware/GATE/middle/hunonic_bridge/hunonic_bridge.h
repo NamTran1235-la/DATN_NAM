@@ -17,13 +17,15 @@ typedef struct {
   char id[16];
   /* The IR hub that owns this child.  It is required when an account has
    * more than one IR hub. */
+  char hub_id[32];
+  char hub_type[24];
   /* Hunonic may supply an opaque, encrypted routing ID for an IR child. */
   char root_id[256];
   bool root_id_is_encrypted;
   char name[32];
   int brand;
-  char topic_sub[128];
-  char topic_pub[128];
+  char topic_sub[160];
+  char topic_pub[160];
   int power;
   int temp;
   int mode;
