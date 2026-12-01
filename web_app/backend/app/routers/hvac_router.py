@@ -120,9 +120,13 @@ def control_hvac(
                 detail=f"Không thể điều khiển: {reason}"
             )
 
+    ac_devices = latest_gateway_status.get("ac_devices") or {}
     dev_id = req.device_id.strip() if req.device_id else latest_gateway_status.get("ac_id", "")
-    if not dev_id and latest_gateway_status.get("ac_devices"):
-        dev_id = next(iter(latest_gateway_status["ac_devices"].keys()), "")
+    if not dev_id and ac_devices:
+        dev_id = next(iter(ac_devices.keys()), "")
+    elif dev_id and ac_devices and dev_id not in ac_devices and len(ac_devices) == 1:
+        # Tự động ánh xạ ID cũ (từ cache trình duyệt/ngữ cảnh) sang ID điều hòa đang hoạt động trên IR Hub
+        dev_id = next(iter(ac_devices.keys()))
 
     cmd = {
         "cmd": "hunonic_ac",
