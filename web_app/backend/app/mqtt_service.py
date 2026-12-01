@@ -156,6 +156,11 @@ def on_message(client, userdata, msg):
                 # was published before this backend subscribed.
                 if ac_id_val and ac_count != 0:
                     devices = latest_gateway_status.setdefault("ac_devices", {})
+                    if ac_count == 1:
+                        # Chỉ giữ đúng 1 điều hòa thật đang có trên Gateway, xóa sạch ID cũ/ảo
+                        for stale_id in [k for k in list(devices.keys()) if k != ac_id_val]:
+                            del devices[stale_id]
+                        _ac_inventory_ids = {ac_id_val}
                     entry = devices.setdefault(ac_id_val, {"id": ac_id_val})
                     for field, source in (("name", "ac_name"), ("brand", "ac_brand"),
                                           ("power", "ac_power"), ("temp", "ac_temp"),
@@ -260,8 +265,9 @@ def on_message(client, userdata, msg):
                 aid = str(data.get("id", ""))
                 if not aid:
                     return
-                if _ac_inventory_ids is not None:
-                    _ac_inventory_ids.add(aid)
+                if _ac_inventory_ids is not None and aid not in _ac_inventory_ids:
+                    logger.info(f"[AC STATE SKIP STALE] Bỏ qua ID điều hòa cũ không còn trên IR Hub: {aid}")
+                    return
 
                 latest_gateway_status["online"] = True
                 latest_gateway_status["last_seen"] = now.isoformat()
